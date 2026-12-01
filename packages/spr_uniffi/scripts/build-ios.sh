@@ -21,8 +21,11 @@ read -r -a simulators <<<"${SPR_UNIFFI_IOS_SIMULATORS:-aarch64-apple-ios-sim x86
 
 # Without Xcode's Metal compiler the prover's build falls back, silently, to
 # compiling its shaders on the device, seconds to minutes at the first proof.
-if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+# SPR_UNIFFI_ALLOW_RUNTIME_SHADERS=1 builds that way on purpose, for a
+# library that will never prove on the device.
+if [[ -z "${SPR_UNIFFI_ALLOW_RUNTIME_SHADERS:-}" ]] && ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
   echo "Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2
+  echo "(or set SPR_UNIFFI_ALLOW_RUNTIME_SHADERS=1 to compile the shaders on the device)" >&2
   exit 1
 fi
 
