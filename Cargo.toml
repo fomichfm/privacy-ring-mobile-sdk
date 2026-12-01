@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "packages/spr_mobile/native/spr-mobile",
+    "packages/spr_uniffi",
     "packages/spr_mobile/example/backend",
 ]
 exclude = ["tools/prove-fixtures"]

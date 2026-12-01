@@ -24,6 +24,9 @@ notes and pending transactions require their matching SDK and deployment.
 - `packages/spr_mobile/native/spr-mobile`: the native wallet, the
   on-device prover and the proving-key store.
 - `packages/spr_mobile`: the Flutter plugin, and an example devnet wallet.
+- `packages/spr_uniffi`: Swift and Kotlin bindings of the same native wallet,
+  generated with UniFFI, for apps that are not Flutter's
+  ([README](packages/spr_uniffi/README.md)).
 - `fixtures`: a 2→2 `/prove` request built with the Zolana prover's test
   helpers, and the Helius prover's response to it.
 - `scripts`: asset staging.

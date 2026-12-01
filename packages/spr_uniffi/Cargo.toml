@@ -1,0 +1,36 @@
+[package]
+name = "spr-uniffi"
+version = "0.1.0"
+description = "Swift and Kotlin bindings for the Zolana mobile wallet, generated with UniFFI."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "spr_uniffi"
+# `staticlib` for an iOS XCFramework, `cdylib` for Android and for the
+# binding generator, `lib` for the tests.
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+# The binding generator (`src/bin/uniffi-bindgen.rs`).
+cli = ["uniffi/cli"]
+
+[dependencies]
+async-trait = "0.1"
+futures-channel = "0.3"
+spr-mobile = { path = "../spr_mobile/native/spr-mobile" }
+uniffi = "=0.32.2"
+
+[dev-dependencies]
+futures-executor = "0.3"
+futures-util = "0.3"
+serde_json = { workspace = true }
+solana-keypair = "3"
+solana-signer = "3.0"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]

@@ -87,6 +87,18 @@ jobs:
             ${{ runner.temp }}/sccache
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
+  # The Swift and Kotlin bindings (packages/spr_uniffi): generated, compiled
+  # and run against the library built for the runner, each with a transport
+  # written in its language. No simulator, no emulator, no network beyond two
+  # pinned jars. `cargo test --workspace` above runs the crate's Rust tests.
+  uniffi-bindings:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: packages/spr_uniffi/scripts/test-swift.sh
+      - run: packages/spr_uniffi/scripts/test-kotlin.sh
+
   # The device tests on emulators. Proof timing comes from phones, in release
   # builds (device-bench.yml).
   android-emulator:

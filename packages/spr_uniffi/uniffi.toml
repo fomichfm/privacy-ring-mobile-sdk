@@ -1,0 +1,13 @@
+# Names of the generated bindings.
+[bindings.swift]
+module_name = "SprMobile"
+
+[bindings.kotlin]
+package_name = "dev.helius.spr.mobile"
+
+# A Kotlin exception already has a `message`; a field of that name does not
+# compile beside it.
+[bindings.kotlin.rename]
+"WalletError.TransportFailed.message" = "reason"
+"WalletError.TransactionOutcomeUnknown.message" = "reason"
+"WalletError.Client.message" = "reason"
