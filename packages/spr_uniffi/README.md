@@ -143,12 +143,41 @@ ANDROID_NDK_HOME=... scripts/build-android.sh out
   depends on `net.java.dev.jna:jna:<version>@aar` and on kotlinx-coroutines.
   API 24, 16 KB pages.
 
-Nothing is published yet: no Swift package, no Maven artifact and no
-precompiled binaries. The library is the whole wallet, the on-device prover
-included, as the Flutter package's is. It also carries the
-flutter_rust_bridge runtime, which the wallet crate depends on
-unconditionally: unused here, and a duplicate-symbol clash if both this
-library and the Flutter one are linked statically into one binary.
+The library is the whole wallet, the on-device prover included, as the
+Flutter package's is. It also carries the flutter_rust_bridge runtime, which
+the wallet crate depends on unconditionally: unused here, and a
+duplicate-symbol clash if both this library and the Flutter one are linked
+statically into one binary.
+
+## Precompiled binaries
+
+The `Precompiled bindings` workflow runs both build scripts on every push to
+`main` and uploads what they make to the GitHub release `uniffi_<hash>`:
+
+| File | Holds |
+| --- | --- |
+| `spr-uniffi-ios.zip` | `SprMobileFFI.xcframework` (device, and the simulator for arm64 and x86_64) and `SprMobile.swift` |
+| `spr-uniffi-android.zip` | `jniLibs/<abi>/libspr_uniffi.so` for arm64-v8a, armeabi-v7a and x86_64, and `kotlin/` |
+
+Each has its SHA-256 beside it, `<file>.sha256`. The hash in the release's
+name is of the sources the library is built from, as committed: this crate,
+the wallet crate, the workspace's `Cargo.toml` and `Cargo.lock`.
+`scripts/release-tag.sh` prints the name for the checked-out commit. Commits
+that leave those sources alone share a release, and an archive in it is never
+replaced.
+
+An app pins a release and the checksum of its archive, and checks it after
+the download:
+
+```sh
+tag=uniffi_...   # scripts/release-tag.sh, or the repository's releases
+curl -fsSLO "https://github.com/helius-labs/privacy-ring-mobile-sdk/releases/download/$tag/spr-uniffi-ios.zip"
+echo "<the pinned sha256>  spr-uniffi-ios.zip" | shasum -a 256 -c
+```
+
+The archives are not signed, unlike the Flutter package's libraries: the
+pinned checksum is what ties an app to one build. Not published yet: a Swift
+package and a Maven artifact.
 
 ## Secrets
 
