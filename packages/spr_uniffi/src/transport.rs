@@ -16,6 +16,10 @@ pub enum TransportError {
     /// not be read. The server then got the request and may have acted on
     /// it, so the wallet does not send it again: a prover would prove the
     /// spend twice. Leave it `None` when no response arrived at all.
+    ///
+    /// `reason` ends up in `WalletError.Client`'s message, which the
+    /// application may log. The wallet masks `api-key=` values in it and
+    /// nothing else: do not put the URL, a token or a header in it.
     Failed { reason: String, status: Option<u16> },
 }
 
@@ -48,6 +52,19 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for TransportError {
 /// [`TransportError`] only when there is none. The wallet waits for the
 /// answer on a thread of its own, so `send` may run anywhere, and must not
 /// call the wallet.
+///
+/// `send` must always end. The wallet waits for it without a limit of its
+/// own, holding its place in the wallet's queue: a `send` that never returns
+/// stops every later call and keeps `discard` from finishing. Bound each
+/// request yourself, by `timeout_ms` when the request has one and by your
+/// own limit when it has none (Solana RPC and indexer calls have none).
+///
+/// Throw [`TransportError`] itself. Anything else is caught and becomes a
+/// failure whose reason is that error's description, which for a networking
+/// error can hold the URL, API key included.
+///
+/// This binding checks no URL: a plaintext `http://` endpoint is passed to
+/// `send` as it is (the Flutter package's own transport refuses one).
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait SprTransport: Send + Sync {

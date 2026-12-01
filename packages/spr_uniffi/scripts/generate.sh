@@ -14,7 +14,10 @@ languages=("$@")
 crate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$crate"
 
-cargo build --quiet --package spr-uniffi
+# The library and the generator in one build, for this machine whatever
+# target the environment names.
+unset CARGO_BUILD_TARGET
+cargo build --quiet --package spr-uniffi --features cli
 target="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 case "$(uname -s)" in
   Darwin) library="$target/debug/libspr_uniffi.dylib" ;;
@@ -24,6 +27,5 @@ esac
 args=()
 for language in "${languages[@]}"; do args+=(--language "$language"); done
 mkdir -p "$out"
-cargo run --quiet --package spr-uniffi --features cli --bin uniffi-bindgen -- \
-  generate "$library" "${args[@]}" --out-dir "$out" --no-format
+"$target/debug/uniffi-bindgen" generate "$library" "${args[@]}" --out-dir "$out" --no-format
 echo "$library"

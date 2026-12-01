@@ -9,8 +9,7 @@
 # SPR_UNIFFI_IOS_SIMULATORS names the simulator targets, both by default; one
 # is enough for a local build.
 #
-# The app links the frameworks the library needs beside it: CoreFoundation,
-# Security, Foundation and Metal, with `-lresolv -lc++`.
+# The app links Metal beside it (and Foundation, as every Swift app does).
 set -euo pipefail
 
 out="${1:?usage: build-ios.sh <out-dir>}"
@@ -19,6 +18,13 @@ crate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 device="aarch64-apple-ios"
 read -r -a simulators <<<"${SPR_UNIFFI_IOS_SIMULATORS:-aarch64-apple-ios-sim x86_64-apple-ios}"
+
+# Without Xcode's Metal compiler the prover's build falls back, silently, to
+# compiling its shaders on the device, seconds to minutes at the first proof.
+if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+  echo "Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2
+  exit 1
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

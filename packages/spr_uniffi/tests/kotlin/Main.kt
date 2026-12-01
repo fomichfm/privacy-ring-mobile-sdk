@@ -4,6 +4,7 @@
 // `WalletException`. No network: the transport answers every Solana RPC call
 // itself.
 
+import dev.helius.spr.mobile.Operation
 import dev.helius.spr.mobile.RegistrationStatus
 import dev.helius.spr.mobile.SprTransport
 import dev.helius.spr.mobile.SprWallet
@@ -12,6 +13,7 @@ import dev.helius.spr.mobile.TransportRequest
 import dev.helius.spr.mobile.TransportResponse
 import dev.helius.spr.mobile.WalletConfig
 import dev.helius.spr.mobile.WalletException
+import dev.helius.spr.mobile.defaultProvingKeysUrl
 import dev.helius.spr.mobile.derivationMessage
 import dev.helius.spr.mobile.sdkVersion
 import java.math.BigInteger
@@ -25,19 +27,24 @@ import kotlinx.coroutines.runBlocking
 
 /**
  * What an application implements over OkHttp. This one answers every
- * JSON-RPC call with "no account at that address", or fails every request.
+ * JSON-RPC call with "no account at that address" (a blockhash to
+ * `getLatestBlockhash`), or fails every request.
  */
 class CannedTransport(private val fails: Boolean = false) : SprTransport {
     val methods: MutableList<String> = Collections.synchronizedList(mutableListOf())
-    val threads: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     override suspend fun send(request: TransportRequest): TransportResponse {
         val call = String(request.body)
-        methods += Regex("\"method\":\"([^\"]+)\"").find(call)?.groupValues?.get(1) ?: ""
-        threads += Thread.currentThread().name
+        val method = Regex("\"method\":\"([^\"]+)\"").find(call)?.groupValues?.get(1) ?: ""
+        methods += method
         if (fails) throw TransportException.Failed("connection refused", null)
         val id = Regex("\"id\":(\\d+)").find(call)?.groupValues?.get(1) ?: "0"
-        val answer = """{"jsonrpc":"2.0","id":$id,"result":{"context":{"slot":1},"value":null}}"""
+        val value = if (method == "getLatestBlockhash") {
+            """{"blockhash":"11111111111111111111111111111111","lastValidBlockHeight":9}"""
+        } else {
+            "null"
+        }
+        val answer = """{"jsonrpc":"2.0","id":$id,"result":{"context":{"slot":1},"value":$value}}"""
         return TransportResponse(
             status = 200u,
             headers = mapOf("content-type" to "application/json"),
@@ -88,7 +95,10 @@ fun main() = runBlocking {
     val account = base58(keys.public.encoded.takeLast(32).toByteArray())
     val signature = sign(keys, derivationMessage(account))
 
-    check(sdkVersion().isNotEmpty(), "the library answers a plain call")
+    check(
+        sdkVersion().isNotEmpty() && defaultProvingKeysUrl().startsWith("https://"),
+        "the library answers plain calls",
+    )
 
     val transport = CannedTransport()
     val wallet = SprWallet.open(config, account, signature, transport)
@@ -97,7 +107,6 @@ fun main() = runBlocking {
         "a call reaches the chain through a Kotlin transport",
     )
     check(transport.methods == listOf("getAccountInfo"), "the transport saw the wallet's one request")
-    check("main" !in transport.threads, "the transport is not asked on the main thread")
 
     val first = async { wallet.registrationStatus() }
     val second = async { wallet.mergingEnabled() }
@@ -123,6 +132,42 @@ fun main() = runBlocking {
             "a transport that throws fails the call with its reason",
         )
     }
+
+    // An object the wallet returned goes back into it.
+    val registration = wallet.prepareRegistration(enableMerging = true)
+    check(registration != null, "an account without a record registers")
+    registration!!
+    check(
+        registration.operation() == Operation.Registration && registration.signers() == listOf(account) &&
+            registration.feePayer() == account && registration.lastValidBlockHeight() == 9uL,
+        "a prepared transaction says what it does, who signs and who pays",
+    )
+    try {
+        wallet.submit(registration, emptyList())
+        check(false, "a transaction without its signature is not sent")
+    } catch (failure: WalletException.SignatureCountMismatch) {
+        check(
+            failure.expected == 1uL && failure.got == 0uL,
+            "a transaction without its signature is refused, with the counts",
+        )
+    }
+    val snapshot = wallet.exportPreparedTransaction(registration)
+    val restored = wallet.restorePreparedTransaction(snapshot)
+    check(restored.message().contentEquals(registration.message()), "a snapshot restores the same message")
+    wallet.release(registration)
+
+    try {
+        wallet.prepareSpend(emptyList())
+        check(false, "a spend to nobody is refused")
+    } catch (failure: WalletException.NoOutputs) {
+        check(true, "a spend to nobody is refused before the network")
+    }
+
+    val provingKeys = wallet.provingKeys()
+    check(
+        provingKeys.status().isNotEmpty() && provingKeys.needed(1u, listOf(2u), 2u).isNotEmpty(),
+        "the proving keys list what is pinned and what a spend needs",
+    )
 
     val reopened = SprWallet.openWithKeys(config, account, wallet.exportKeys(), transport)
     check(

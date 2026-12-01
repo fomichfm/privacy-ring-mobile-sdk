@@ -14,14 +14,16 @@ name = "spr_uniffi"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
-# The binding generator (`src/bin/uniffi-bindgen.rs`).
-cli = ["uniffi/cli"]
+# The binding generator (`src/bin/uniffi-bindgen.rs`), which reads the
+# workspace's metadata to find this crate's `uniffi.toml`. Neither is
+# compiled into the library a device loads.
+cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
 async-trait = "0.1"
 futures-channel = "0.3"
 spr-mobile = { path = "../spr_mobile/native/spr-mobile" }
-uniffi = "=0.32.2"
+uniffi = { version = "=0.32.2", default-features = false }
 
 [dev-dependencies]
 futures-executor = "0.3"

@@ -7,30 +7,28 @@ import CryptoKit
 import Foundation
 
 /// What an application implements over `URLSession`. This one answers every
-/// JSON-RPC call with "no account at that address", or fails every request.
+/// JSON-RPC call with "no account at that address" (a blockhash to
+/// `getLatestBlockhash`), or fails every request.
 final class CannedTransport: SprTransport, @unchecked Sendable {
     private let fails: Bool
     private let lock = NSLock()
     private var asked: [String] = []
-    private var sawMainThread = false
 
     init(fails: Bool = false) { self.fails = fails }
 
     var methods: [String] { lock.withLock { asked } }
-    var ranOnMainThread: Bool { lock.withLock { sawMainThread } }
 
     func send(request: TransportRequest) async throws -> TransportResponse {
         let call = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
-        let onMain = pthread_main_np() != 0
-        lock.withLock {
-            asked.append(call["method"] as? String ?? "")
-            sawMainThread = sawMainThread || onMain
-        }
+        lock.withLock { asked.append(call["method"] as? String ?? "") }
         if fails { throw TransportError.Failed(reason: "connection refused", status: nil) }
+        let value: Any = call["method"] as? String == "getLatestBlockhash"
+            ? ["blockhash": "11111111111111111111111111111111", "lastValidBlockHeight": 9]
+            : NSNull()
         let answer: [String: Any] = [
             "jsonrpc": "2.0",
             "id": call["id"] ?? 0,
-            "result": ["context": ["slot": 1], "value": NSNull()],
+            "result": ["context": ["slot": 1], "value": value],
         ]
         return TransportResponse(
             status: 200,
@@ -80,7 +78,10 @@ let account = base58(signer.publicKey.rawRepresentation)
 let message = try derivationMessage(solanaPubkey: account)
 let signature = try signer.signature(for: message)
 
-check(sdkVersion().isEmpty == false, "the library answers a plain call")
+check(
+    sdkVersion().isEmpty == false && defaultProvingKeysUrl().hasPrefix("https://"),
+    "the library answers plain calls"
+)
 
 let transport = CannedTransport()
 let wallet = try await SprWallet.open(
@@ -92,7 +93,6 @@ let wallet = try await SprWallet.open(
 let status = try await wallet.registrationStatus()
 check(status == .notRegistered, "a call reaches the chain through a Swift transport")
 check(transport.methods == ["getAccountInfo"], "the transport saw the wallet's one request")
-check(transport.ranOnMainThread == false, "the transport is not asked on the main thread")
 
 async let first = wallet.registrationStatus()
 async let second = wallet.mergingEnabled()
@@ -124,6 +124,39 @@ do {
 } catch WalletError.Client(let reason) {
     check(reason.contains("connection refused"), "a transport that throws fails the call with its reason")
 }
+
+// An object the wallet returned goes back into it.
+guard let registration = try await wallet.prepareRegistration(enableMerging: true) else {
+    check(false, "an account without a record registers")
+    exit(1)
+}
+check(
+    registration.operation() == .registration && registration.signers() == [account]
+        && registration.feePayer() == account && registration.lastValidBlockHeight() == 9,
+    "a prepared transaction says what it does, who signs and who pays"
+)
+do {
+    _ = try await wallet.submit(pending: registration, signatures: [])
+    check(false, "a transaction without its signature is not sent")
+} catch WalletError.SignatureCountMismatch(let expected, let got) {
+    check(expected == 1 && got == 0, "a transaction without its signature is refused, with the counts")
+}
+let snapshot = try await wallet.exportPreparedTransaction(pending: registration)
+let restored = try await wallet.restorePreparedTransaction(snapshot: snapshot)
+check(restored.message() == registration.message(), "a snapshot restores the same message")
+try await wallet.release(pending: registration)
+
+do {
+    _ = try await wallet.prepareSpend(outputs: [])
+    check(false, "a spend to nobody is refused")
+} catch WalletError.NoOutputs {
+    check(true, "a spend to nobody is refused before the network")
+}
+
+let provingKeys = try await wallet.provingKeys()
+let pinned = try await provingKeys.status()
+let needed = try await provingKeys.needed(maxInputs: 1, outputs: [2], maxMergeInputs: 2)
+check(!pinned.isEmpty && !needed.isEmpty, "the proving keys list what is pinned and what a spend needs")
 
 let saved = try await wallet.exportKeys()
 let reopened = try await SprWallet.openWithKeys(

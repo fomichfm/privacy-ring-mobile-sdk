@@ -10,16 +10,44 @@ use crate::{
     worker,
 };
 
+/// What a [`ProvingKeyListener`] threw.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
+pub enum ListenerError {
+    Failed { reason: String },
+}
+
+impl std::fmt::Display for ListenerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ListenerError::Failed { reason } = self;
+        formatter.write_str(reason)
+    }
+}
+
+impl std::error::Error for ListenerError {}
+
+/// Whatever the application's `onProgress` throws arrives as this, instead
+/// of ending the download's thread.
+impl From<uniffi::UnexpectedUniFFICallbackError> for ListenerError {
+    fn from(failure: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        ListenerError::Failed {
+            reason: failure.reason,
+        }
+    }
+}
+
 /// Hears how a proving-key download is going.
 #[uniffi::export(with_foreign)]
 pub trait ProvingKeyListener: Send + Sync {
     /// Called from the download's thread after each part. Return `false` to
-    /// stop the download; the parts already on the device are kept.
-    fn on_progress(&self, progress: ProvingKeyProgress) -> bool;
+    /// stop the download; the parts already on the device are kept. A
+    /// listener that throws stops it the same way.
+    fn on_progress(&self, progress: ProvingKeyProgress) -> Result<bool, ListenerError>;
 }
 
 /// The proving keys a wallet proves with on the device. Its calls run beside
-/// the wallet's own and outlive it.
+/// the wallet's own and outlive it. While this handle lives the key the
+/// wallet last proved with stays loaded, also after `SprWallet.discard`:
+/// drop the handle (Kotlin: `close()` it) to let it go.
 #[derive(uniffi::Object)]
 pub struct ProvingKeys {
     inner: Arc<spr_mobile::ProvingKeys>,
@@ -67,7 +95,9 @@ impl ProvingKeys {
             keys.prefetch(names, move |progress| {
                 let listener = listener.clone();
                 Box::pin(async move {
-                    listener.is_none_or(|listener| listener.on_progress(progress.mirror()))
+                    listener.is_none_or(|listener| {
+                        listener.on_progress(progress.mirror()).unwrap_or(false)
+                    })
                 })
             })
         })

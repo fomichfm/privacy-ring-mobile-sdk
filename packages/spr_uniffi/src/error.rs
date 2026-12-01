@@ -93,7 +93,8 @@ mirror_enum! {
         ProverLoadFailed,
         /// The prepared circuit's shape is not one the wallet proves.
         UnsupportedCircuit,
-        /// Reported by a transport that refuses a plaintext Solana RPC URL.
+        /// Raised by the Flutter package's Dart layer for a plaintext Solana
+        /// RPC URL; never by this binding, which checks no URL.
         RpcUrlInsecure { url: String },
         /// As `RpcUrlInsecure`, for the indexer URL.
         IndexerUrlInsecure { url: String },

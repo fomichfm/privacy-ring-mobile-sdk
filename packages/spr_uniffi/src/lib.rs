@@ -10,7 +10,8 @@
 //!
 //! - every wallet call is `async` and runs on a thread of this library's own
 //!   ([`worker`]), so no caller's thread is held while the wallet reads,
-//!   decrypts or proves;
+//!   decrypts or proves; a call cannot be cancelled, only no longer waited
+//!   for;
 //! - the application's HTTP client is a [`SprTransport`] it implements;
 //! - failures arrive as [`WalletError`], with their fields;
 //! - the wallet crate's records and enums are declared again here under
@@ -26,7 +27,7 @@ mod wallet;
 mod worker;
 
 pub use error::WalletError;
-pub use prover::{LocalProver, ProvingKeyListener, ProvingKeys};
+pub use prover::{ListenerError, LocalProver, ProvingKeyListener, ProvingKeys};
 pub use transport::{SprTransport, TransportError};
 pub use types::*;
 pub use wallet::{CachedOutput, PreparedTransaction, SprWallet};
@@ -39,6 +40,13 @@ uniffi::setup_scaffolding!();
 #[uniffi::export]
 pub fn sdk_version() -> String {
     spr_mobile::sdk_version()
+}
+
+/// Where the proving keys are downloaded from unless
+/// `WalletConfig.proving_key_url` or a catalog says otherwise.
+#[uniffi::export]
+pub fn default_proving_keys_url() -> String {
+    spr_mobile::DEFAULT_PROVING_KEYS_URL.to_string()
 }
 
 /// The Zolana derivation message the wallet's signer signs once, with

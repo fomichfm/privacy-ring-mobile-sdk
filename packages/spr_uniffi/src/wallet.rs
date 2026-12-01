@@ -1,6 +1,9 @@
 //! The private wallet, and the transactions it prepares.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, PoisonError, RwLock,
+};
 
 use spr_mobile::MobileWallet;
 
@@ -115,19 +118,35 @@ fn cached(outputs: Vec<Arc<CachedOutput>>) -> Vec<spr_mobile::CachedOutput> {
 /// prepared transaction's `message`.
 ///
 /// The wallet keeps no chain state between calls: balances, spends and
-/// history read the wallet's notes from the indexer when they run. Every
-/// call is `async` and runs on a thread of the library's own. Calls that
-/// read notes or prepare a deposit, a spend or a merge run one at a time;
-/// the others run beside each other.
+/// history read the wallet's notes from the indexer when they run.
+///
+/// Every call is `async` and runs on a thread of the library's own. A call
+/// that reads notes or prepares a transaction has the wallet to itself while
+/// it runs; the others share it with each other, and wait for one that has
+/// it to itself. So a long call (a proof, a `submit` waiting for
+/// confirmation) holds up the calls behind it: this is not a wallet to call
+/// from many places at once.
+///
+/// A call cannot be cancelled. Cancelling the Swift task or the Kotlin
+/// coroutine that awaits it stops the wait, never the call: a cancelled
+/// `submit` may still send. After one, ask `waitForTransaction` before
+/// preparing the payment again.
 #[derive(uniffi::Object)]
 pub struct SprWallet {
     inner: Arc<RwLock<Option<MobileWallet>>>,
+    /// Set by `discard` before it waits for the calls in progress, so that
+    /// nothing begins after it was called.
+    discarded: Arc<AtomicBool>,
+    /// Public, and the same for as long as the wallet is open.
+    shielded_address: String,
 }
 
 impl SprWallet {
     fn opened(wallet: MobileWallet) -> Arc<Self> {
         Arc::new(Self {
+            shielded_address: wallet.shielded_address(),
             inner: Arc::new(RwLock::new(Some(wallet))),
+            discarded: Arc::default(),
         })
     }
 
@@ -137,14 +156,14 @@ impl SprWallet {
         T: Send + 'static,
         F: FnOnce(&MobileWallet) -> Result<T, spr_mobile::WalletError> + Send + 'static,
     {
+        if self.discarded.load(Ordering::Acquire) {
+            return Err(WalletError::WalletClosed);
+        }
         let inner = Arc::clone(&self.inner);
+        let discarded = Arc::clone(&self.discarded);
         worker::run(move || {
             let wallet = inner.read().unwrap_or_else(PoisonError::into_inner);
-            call(
-                wallet
-                    .as_ref()
-                    .ok_or(spr_mobile::WalletError::WalletClosed)?,
-            )
+            call(open(&discarded, wallet.as_ref())?)
         })
         .await
     }
@@ -155,17 +174,62 @@ impl SprWallet {
         T: Send + 'static,
         F: FnOnce(&mut MobileWallet) -> Result<T, spr_mobile::WalletError> + Send + 'static,
     {
+        if self.discarded.load(Ordering::Acquire) {
+            return Err(WalletError::WalletClosed);
+        }
         let inner = Arc::clone(&self.inner);
+        let discarded = Arc::clone(&self.discarded);
         worker::run(move || {
             let mut wallet = inner.write().unwrap_or_else(PoisonError::into_inner);
-            call(
-                wallet
-                    .as_mut()
-                    .ok_or(spr_mobile::WalletError::WalletClosed)?,
-            )
+            call(open(&discarded, wallet.as_mut())?)
         })
         .await
     }
+
+    /// A call that returns a prepared transaction, which may hold notes
+    /// reserved in the wallet. The application releases them through the
+    /// transaction it is handed (`submit`, `confirm`, `release`). One it
+    /// stopped waiting for is never handed over, so its notes are released
+    /// here: a cached merge's would otherwise stay reserved for as long as
+    /// the wallet is open.
+    async fn prepared<F>(&self, call: F) -> Result<Arc<PreparedTransaction>, WalletError>
+    where
+        F: FnOnce(
+                &mut MobileWallet,
+            ) -> Result<spr_mobile::PreparedTransaction, spr_mobile::WalletError>
+            + Send
+            + 'static,
+    {
+        if self.discarded.load(Ordering::Acquire) {
+            return Err(WalletError::WalletClosed);
+        }
+        let inner = Arc::clone(&self.inner);
+        let discarded = Arc::clone(&self.discarded);
+        let abandoned = Arc::clone(&self.inner);
+        worker::run_or(
+            move || {
+                let mut wallet = inner.write().unwrap_or_else(PoisonError::into_inner);
+                call(open(&discarded, wallet.as_mut())?)
+            },
+            move |prepared| {
+                let wallet = abandoned.read().unwrap_or_else(PoisonError::into_inner);
+                if let Some(wallet) = wallet.as_ref() {
+                    wallet.release(&prepared);
+                }
+            },
+        )
+        .await
+        .map(PreparedTransaction::new)
+    }
+}
+
+/// The wallet a call may use: none once `discard` was called, also for a
+/// call that was already waiting its turn.
+fn open<W>(discarded: &AtomicBool, wallet: Option<W>) -> Result<W, spr_mobile::WalletError> {
+    if discarded.load(Ordering::Acquire) {
+        return Err(spr_mobile::WalletError::WalletClosed);
+    }
+    wallet.ok_or(spr_mobile::WalletError::WalletClosed)
 }
 
 #[uniffi::export]
@@ -213,13 +277,18 @@ impl SprWallet {
         .map(Self::opened)
     }
 
-    /// Drop the wallet and its keys once the calls in progress have ended.
-    /// Later calls fail with `WalletError.WalletClosed`. Prepared
-    /// transactions and the proving keys' handle outlive it.
+    /// Close the wallet. From this call on every other call fails with
+    /// `WalletError.WalletClosed`, also one that was waiting its turn; the
+    /// calls already running finish and answer, and `discard` returns once
+    /// they have, with the wallet and its keys dropped. Prepared
+    /// transactions and the proving keys' handle outlive it, and a proving
+    /// key stays loaded while that handle lives.
     ///
     /// Not named `close`: a generated Kotlin object already has one, which
-    /// frees its handle.
+    /// frees its handle. Unlike the Flutter package's `close`, it does not
+    /// fail the requests in flight: the transport is the application's.
     pub async fn discard(&self) {
+        self.discarded.store(true, Ordering::Release);
         let inner = Arc::clone(&self.inner);
         let _ = worker::run(move || {
             inner.write().unwrap_or_else(PoisonError::into_inner).take();
@@ -231,7 +300,11 @@ impl SprWallet {
     /// This wallet's shielded address, base58: what a sender needs to pay it
     /// privately without a registry lookup.
     pub async fn shielded_address(&self) -> Result<String, WalletError> {
-        self.shared(|wallet| Ok(wallet.shielded_address())).await
+        // Kept from `open`: it does not wait behind a call in progress.
+        if self.discarded.load(Ordering::Acquire) {
+            return Err(WalletError::WalletClosed);
+        }
+        Ok(self.shielded_address.clone())
     }
 
     /// The wallet's derived keys, for the application's secure storage.
@@ -299,12 +372,8 @@ impl SprWallet {
         mint: Option<String>,
         priority_fee_lamports: Option<u64>,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
-        self.exclusive(move |wallet| {
-            wallet
-                .prepare_deposit(mint, amount, priority_fee_lamports)
-                .map(PreparedTransaction::new)
-        })
-        .await
+        self.prepared(move |wallet| wallet.prepare_deposit(mint, amount, priority_fee_lamports))
+            .await
     }
 
     /// Build and prove a spend of `mint` (SOL for `None`) to `outputs`, in
@@ -320,16 +389,14 @@ impl SprWallet {
         proving: Option<Proving>,
         priority_fee_lamports: Option<u64>,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
-        self.exclusive(move |wallet| {
-            wallet
-                .prepare_spend(
-                    outputs.mirror(),
-                    mint,
-                    fee_payer,
-                    proving.mirror(),
-                    priority_fee_lamports,
-                )
-                .map(PreparedTransaction::new)
+        self.prepared(move |wallet| {
+            wallet.prepare_spend(
+                outputs.mirror(),
+                mint,
+                fee_payer,
+                proving.mirror(),
+                priority_fee_lamports,
+            )
         })
         .await
     }
@@ -346,16 +413,14 @@ impl SprWallet {
         proving: Option<Proving>,
         priority_fee_lamports: Option<u64>,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
-        self.exclusive(move |wallet| {
-            wallet
-                .prepare_merge(
-                    mint,
-                    max_inputs,
-                    fee_payer,
-                    proving.mirror(),
-                    priority_fee_lamports,
-                )
-                .map(PreparedTransaction::new)
+        self.prepared(move |wallet| {
+            wallet.prepare_merge(
+                mint,
+                max_inputs,
+                fee_payer,
+                proving.mirror(),
+                priority_fee_lamports,
+            )
         })
         .await
     }
@@ -373,17 +438,15 @@ impl SprWallet {
         priority_fee_lamports: Option<u64>,
         input_ids: Option<Vec<String>>,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
-        self.exclusive(move |wallet| {
-            wallet
-                .prepare_cached_merge(
-                    target.mirror(),
-                    mint,
-                    max_inputs,
-                    proving.mirror(),
-                    priority_fee_lamports,
-                    input_ids,
-                )
-                .map(PreparedTransaction::new)
+        self.prepared(move |wallet| {
+            wallet.prepare_cached_merge(
+                target.mirror(),
+                mint,
+                max_inputs,
+                proving.mirror(),
+                priority_fee_lamports,
+                input_ids,
+            )
         })
         .await
     }
@@ -398,16 +461,14 @@ impl SprWallet {
         fee_payer: Option<String>,
         priority_fee_lamports: Option<u64>,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
-        self.exclusive(move |wallet| {
-            wallet
-                .prepare_cached_spend(
-                    outputs.mirror(),
-                    cached(cached_inputs),
-                    mint,
-                    fee_payer,
-                    priority_fee_lamports,
-                )
-                .map(PreparedTransaction::new)
+        self.prepared(move |wallet| {
+            wallet.prepare_cached_spend(
+                outputs.mirror(),
+                cached(cached_inputs),
+                mint,
+                fee_payer,
+                priority_fee_lamports,
+            )
         })
         .await
     }
@@ -474,7 +535,7 @@ impl SprWallet {
         &self,
         pending: Arc<PreparedTransaction>,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
-        self.shared(move |wallet| wallet.refresh(&pending.inner).map(PreparedTransaction::new))
+        self.prepared(move |wallet| wallet.refresh(&pending.inner))
             .await
     }
 
@@ -494,6 +555,10 @@ impl SprWallet {
         &self,
         snapshot: String,
     ) -> Result<Arc<PreparedTransaction>, WalletError> {
+        // Not through `prepared`: a restored transaction's outcome is not
+        // known, so its notes stay reserved even when the application
+        // stopped waiting for this call. Restoring the snapshot again gives
+        // a handle to release them with.
         self.shared(move |wallet| {
             wallet
                 .restore_prepared_transaction(snapshot)
